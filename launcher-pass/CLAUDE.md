@@ -93,12 +93,14 @@ view; `+` the creation menu and `+!` its confirm step (each `…!` variant match
 first). Module locals are caches
 only (`indexReady`/`indexAt`, `detailCache`, `lastDetailPath`, `detailActions`,
 `lastQuery`). The launcher VM also tracks a "current entry" (last entry opened /
-acted on / narrowed to a single hit) and publishes it via
-`noctalia.state.set(STATE_CURRENT_ENTRY, …)` (`setCurrentEntry`, deduped by
-`lastPublishedEntry`) for the service VM's quick-action IPC — it is *not*
-navigation state, nothing routes on it. Drill-in / back are
-`launcher.setQuery(...)`; a bare `""`
-does not re-fire `onQuery`, so root "Go back" uses `" "` (trims to empty).
+acted on / created / narrowed to a single hit) and publishes it via
+`noctalia.state.set(STATE_CURRENT_ENTRY, …)` for the service VM's quick-action
+IPC. It mirrors the normalized last view in `STATE_LAST_QUERY` for `reopen`
+(detail without filter, confirm views to parent); neither value routes normal
+navigation, though an exact `STATE_LAST_QUERY` match tells detail parsing that a
+reopen handed it a whole path with no row filter. Drill-in / back are
+`launcher.setQuery(...)`; a bare `""` does not re-fire `onQuery`, so root "Go
+back" uses `" "` (trims to empty).
 
 ### Listing — index file + grep
 
@@ -348,23 +350,22 @@ picked one:
 
 - `fetchDetail` — opened the detail view;
 - `runAction` — activated a Copy/Type row;
+- `newEntry` — created a new entry with `pass generate`;
 - `onQuery`'s grep callback — the query narrowed to **exactly one** `entry:`
   row (0 or 2+ leaves the previous value; folders never count).
 
 Each of those calls `setCurrentEntry`, which publishes the path via
-`noctalia.state.set(STATE_CURRENT_ENTRY, …)` (deduped by `lastPublishedEntry`)
-— the only channel the service VM can read it on. State persists across the
-launcher closing, so a shortcut fired seconds later still hits the entry that
-was on screen. `onIpc` reads `noctalia.state.get(STATE_CURRENT_ENTRY)` when no
-payload is given. An explicit `[entryPath]` payload overrides it (and is
-re-published as the current entry) — but `noctalia msg` splits its args on
-whitespace, so that payload **must be space-free**; an entry whose name has
-spaces is only reachable through the no-payload / state path. `event` not in
-`QUICK_ACTIONS` → `notification.quick-action-unknown`; no payload and nothing in
-state yet → `notification.no-current-entry`; both under the
-`notification.quick-action-failed` title, nothing runs. The one exception is
-`reopen`, which falls back to the resolved launcher provider prefix when there
-is no current entry yet (first launch).
+`noctalia.state.set(STATE_CURRENT_ENTRY, …)` — the only channel the service VM
+can read it on. State persists across the launcher closing, so a shortcut fired
+seconds later still hits the entry that was on screen. `onIpc` reads
+`noctalia.state.get(STATE_CURRENT_ENTRY)` when no payload is given. An explicit
+`[entryPath]` payload overrides it; the IPC payload is all text after `<event>`,
+so spaces in the path are preserved. `event` not in `QUICK_ACTIONS` →
+`notification.quick-action-unknown`; no target →
+`notification.no-current-entry`. `reopen` instead reads
+`STATE_LAST_QUERY` (`setLastQuery`), updated on every `onQuery` (normalized:
+`""` at root, detail without filter, confirm views to parent) and on `newEntry`,
+falling back to the resolved launcher provider prefix when unset or empty.
 
 `QUICK_ACTIONS` maps each event to the **same helper the matching detail row
 uses**:
@@ -378,7 +379,7 @@ uses**:
 | `type-username` | `quickResolve` → `typeValue(data.username)` |
 | `type-password` | `quickResolve` → `typeValue(data.password)` |
 | `autotype` | `autotypeEntry(p)` |
-| `reopen` | `reopenLauncherPanel(":"..p.." ")` |
+| `reopen` | `reopenLauncherPanel(STATE_LAST_QUERY or "")` |
 
 `copy-password` / `copy-otp` / `type-otp` decrypt through `pass` themselves and
 need nothing more. The username/password ones need the parsed body first:
@@ -463,12 +464,11 @@ Its own `+` prefix (never produced by browsing), `+!` for the confirm step
   "does not exist" proceeds; exit 0 → `notification.create-exists`, anything
   else → `notification.create-failed`. On "proceed": close the panel, run
   `pass generate <path>` (no `-i` — brand-new entry, encrypt only, no pinentry;
-  `pass` still rejects `..`; via `runUnbounded`). On success
-  `buildIndex(nil)` (new entry enters the store index); then if `terminalArgv()`
-  resolves, spawn `pass edit <path>` in that terminal (EDITOR from
-  `editorCommand`, as in `editEntry`) via **`runUnbounded`** — runAsync's 60 s
-  ceiling would kill the terminal mid-edit. The launcher
-  **stays closed** either way; the only completion signal is
+  `pass` still rejects `..`; via `runUnbounded`). On success it targets the new
+  entry (`lastDetailPath`, `STATE_CURRENT_ENTRY`, `STATE_LAST_QUERY`) and runs
+  `buildIndex(nil)`; then if `terminalArgv()` resolves, spawns `pass edit
+  <path>` via **`runUnbounded`** and clears `detailCache[path]` on return. The
+  launcher **stays closed** either way; the only completion signal is
   `notification.created`, fired when `pass edit` returns (or right after
   `pass generate` when there is no terminal). No reopen into the detail view —
   that produced a close/reopen flicker when the editor exited.
@@ -574,19 +574,18 @@ Do not regress these without a deliberate reason:
 12. **Quick-action IPC** — `onIpc(event, payload)` on the `[[service]]` entry
     (`…:quick-actions`, *not* the launcher provider — those aren't
     IPC-addressable) runs exactly one detail action with the launcher closed,
-    or reopens the detail view for `reopen`.
+    or reopens the last launcher view for `reopen`.
     Events: `copy-password`, `copy-otp`, `type-otp`, `copy-username`,
     `type-username`, `type-password`, `autotype` — each routed to the *same*
     helper as the matching detail row (via `withEntryData` for the ones needing
-    the decrypted body); `reopen` calls `reopenLauncherPanel` to open the
-    detail view. Target: the `[entryPath]` payload (space-free — CLI
-    splits on whitespace), else the launcher VM's current entry bridged through
-    `noctalia.state` (`STATE_CURRENT_ENTRY`; last entry opened / acted on /
-    narrowed to a single search hit). Unknown event →
+    the decrypted body); `reopen` calls `reopenLauncherPanel` with
+    `STATE_LAST_QUERY` (or `":"..payload.." "`). Target: `[entryPath]` payload
+    (spaces preserved), else `STATE_CURRENT_ENTRY` (last entry opened / acted on /
+    created / narrowed to a single search hit). Unknown event →
     `notification.quick-action-unknown`; no target →
-    `notification.no-current-entry` for the action events, while `reopen`
-    falls back to the resolved launcher provider prefix. Events are matched in
-    `QUICK_ACTIONS`, not declared in `plugin.toml`.
+    `notification.no-current-entry` for action events, while `reopen` opens
+    the resolved launcher provider prefix. Events are matched in `QUICK_ACTIONS`,
+    not declared in `plugin.toml`.
 13. **Search result order** — password files rank above folders unless the
     query typed a folder's *entire* folder-relative path (`pathFullyTyped`), in
     which case that folder leads. `m.group` (0 exact folder / 1 file / 2 other
@@ -634,8 +633,12 @@ should survive into future changes:
 - **Detail path/filter boundary resolved against known paths.** `:<path> <filter>`
   can't split on the first space because a path may contain spaces;
   `splitDetailQuery` uses `lastDetailPath` then `detailCache` (longest match).
-  This also fixed a bug where typing anything in an open detail view turned the
-  whole string into a bogus entry path and fired a `pass show` per keystroke.
+  Entry activation and the Generate confirm view set `lastDetailPath` to their
+  exact target, and an exact `STATE_LAST_QUERY` match treats a reopened detail
+  query as the whole path (no filter), so a spaced path can't be mistaken for a
+  shorter known path plus filter. This also fixed a bug where typing anything in
+  an open detail view turned the whole string into a bogus entry path and fired
+  a `pass show` per keystroke.
 - **Row actions dispatch via a module-local `detailActions` table**, keyed by an
   opaque `act:<n>` id, not by encoding `{verb, kind, key, value}` into the id
   string (field keys/values can contain anything). Only one detail view is live,
@@ -743,9 +746,9 @@ should survive into future changes:
   (`noctalia.state.get`), since the two VMs share no Luau state. The single-hit
   rule is deliberately strict (not "top of the list"): auto-typing into a
   focused window is unforgiving, so a broad query with several matches must
-  *not* silently retarget. A space-free `payload` path is still accepted as an
-  explicit override (`noctalia msg` splits args on whitespace, so a spaced entry
-  name can only come through the state path).
+  *not* silently retarget. An explicit `payload` path is still accepted as an
+  override; the IPC payload keeps spaces after `<event>`, so spaced entry names
+  work there too.
 - **`<leader>` (`shell.launcher.provider_prefix`, `/` by default) is read at
   runtime.** The one value in the pinentry reopen that must never be hardcoded.
 - **The provider trigger word is resolved at runtime too.** The resolved
@@ -773,7 +776,7 @@ should survive into future changes:
 |---|---|
 | `function onQuery(text)` | keystroke handler; `text` is everything after the prefix (subject to `debounce_ms`) |
 | `function onActivate(id)` | row picked; `id` is the string set on that row |
-| `function onIpc(event, payload)` | fires in the `[[service]]` VM only: `noctalia msg plugin <id>:quick-actions all <event> [payload]`. `[[launcher_provider]]` entries are **not** IPC-addressable. `payload` is the CLI args after `<event>`, whitespace-joined → space-free in practice. |
+| `function onIpc(event, payload)` | fires in the `[[service]]` VM only: `noctalia msg plugin <id>:quick-actions all <event> [payload]`. `[[launcher_provider]]` entries are **not** IPC-addressable. `payload` is the CLI text after `<event>`, spaces preserved. |
 | `launcher.setResults(query, rows)` | publish rows; `query` **must echo** the answering `onQuery` text so stale async results are dropped; `{}` clears |
 | `launcher.setQuery(text)` | rewrite the launcher input, keep it open, re-fire `onQuery` (drill-in / back). A bare `""` does not re-fire. |
 
