@@ -348,23 +348,21 @@ picked one:
 
 - `fetchDetail` — opened the detail view;
 - `runAction` — activated a Copy/Type row;
+- `newEntry` — created a new entry with `pass generate`;
 - `onQuery`'s grep callback — the query narrowed to **exactly one** `entry:`
   row (0 or 2+ leaves the previous value; folders never count).
 
 Each of those calls `setCurrentEntry`, which publishes the path via
-`noctalia.state.set(STATE_CURRENT_ENTRY, …)` (deduped by `lastPublishedEntry`)
-— the only channel the service VM can read it on. State persists across the
-launcher closing, so a shortcut fired seconds later still hits the entry that
-was on screen. `onIpc` reads `noctalia.state.get(STATE_CURRENT_ENTRY)` when no
-payload is given. An explicit `[entryPath]` payload overrides it (and is
-re-published as the current entry) — but `noctalia msg` splits its args on
-whitespace, so that payload **must be space-free**; an entry whose name has
-spaces is only reachable through the no-payload / state path. `event` not in
-`QUICK_ACTIONS` → `notification.quick-action-unknown`; no payload and nothing in
-state yet → `notification.no-current-entry`; both under the
-`notification.quick-action-failed` title, nothing runs. The one exception is
-`reopen`, which falls back to the normal `<leader>pass ` root view when there is
-no current entry yet (first launch).
+`noctalia.state.set(STATE_CURRENT_ENTRY, …)` — the only channel the service VM
+can read it on. State persists across the launcher closing, so a shortcut fired
+seconds later still hits the entry that was on screen. `onIpc` reads
+`noctalia.state.get(STATE_CURRENT_ENTRY)` when no payload is given. An explicit
+`[entryPath]` payload overrides it (space-free — `noctalia msg` splits on
+whitespace). `event` not in `QUICK_ACTIONS` → `notification.quick-action-unknown`;
+no target → `notification.no-current-entry`. `reopen` instead reads
+`STATE_LAST_QUERY` (`setLastQuery`), updated on every `onQuery` (normalized:
+`""` at root, detail without filter, confirm views to parent) and on `newEntry`,
+falling back to `<leader>pass ` when unset or empty.
 
 `QUICK_ACTIONS` maps each event to the **same helper the matching detail row
 uses**:
@@ -378,7 +376,7 @@ uses**:
 | `type-username` | `quickResolve` → `typeValue(data.username)` |
 | `type-password` | `quickResolve` → `typeValue(data.password)` |
 | `autotype` | `autotypeEntry(p)` |
-| `reopen` | `reopenLauncherPanel(":"..p.." ")` |
+| `reopen` | `reopenLauncherPanel(STATE_LAST_QUERY or "")` |
 
 `copy-password` / `copy-otp` / `type-otp` decrypt through `pass` themselves and
 need nothing more. The username/password ones need the parsed body first:
@@ -463,12 +461,11 @@ Its own `+` prefix (never produced by browsing), `+!` for the confirm step
   "does not exist" proceeds; exit 0 → `notification.create-exists`, anything
   else → `notification.create-failed`. On "proceed": close the panel, run
   `pass generate <path>` (no `-i` — brand-new entry, encrypt only, no pinentry;
-  `pass` still rejects `..`; via `runUnbounded`). On success
-  `buildIndex(nil)` (new entry enters the store index); then if `terminalArgv()`
-  resolves, spawn `pass edit <path>` in that terminal (EDITOR from
-  `editorCommand`, as in `editEntry`) via **`runUnbounded`** — runAsync's 60 s
-  ceiling would kill the terminal mid-edit. The launcher
-  **stays closed** either way; the only completion signal is
+  `pass` still rejects `..`; via `runUnbounded`). On success it targets the new
+  entry (`lastDetailPath`, `STATE_CURRENT_ENTRY`, `STATE_LAST_QUERY`) and runs
+  `buildIndex(nil)`; then if `terminalArgv()` resolves, spawns `pass edit
+  <path>` via **`runUnbounded`** and clears `detailCache[path]` on return. The
+  launcher **stays closed** either way; the only completion signal is
   `notification.created`, fired when `pass edit` returns (or right after
   `pass generate` when there is no terminal). No reopen into the detail view —
   that produced a close/reopen flicker when the editor exited.
@@ -571,19 +568,18 @@ Do not regress these without a deliberate reason:
 12. **Quick-action IPC** — `onIpc(event, payload)` on the `[[service]]` entry
     (`…:quick-actions`, *not* the launcher provider — those aren't
     IPC-addressable) runs exactly one detail action with the launcher closed,
-    or reopens the detail view for `reopen`.
+    or reopens the last launcher view for `reopen`.
     Events: `copy-password`, `copy-otp`, `type-otp`, `copy-username`,
     `type-username`, `type-password`, `autotype` — each routed to the *same*
     helper as the matching detail row (via `withEntryData` for the ones needing
-    the decrypted body); `reopen` calls `reopenLauncherPanel` to open the
-    detail view. Target: the `[entryPath]` payload (space-free — CLI
-    splits on whitespace), else the launcher VM's current entry bridged through
-    `noctalia.state` (`STATE_CURRENT_ENTRY`; last entry opened / acted on /
-    narrowed to a single search hit). Unknown event →
+    the decrypted body); `reopen` calls `reopenLauncherPanel` with
+    `STATE_LAST_QUERY` (or `":"..payload.." "`). Target: `[entryPath]` payload
+    (space-free), else `STATE_CURRENT_ENTRY` (last entry opened / acted on /
+    created / narrowed to a single search hit). Unknown event →
     `notification.quick-action-unknown`; no target →
-    `notification.no-current-entry` for the action events, while `reopen`
-    falls back to the normal `<leader>pass ` root view. Events are matched in
-    `QUICK_ACTIONS`, not declared in `plugin.toml`.
+    `notification.no-current-entry` for action events, while `reopen` opens
+    `<leader>pass `. Events are matched in `QUICK_ACTIONS`, not declared in
+    `plugin.toml`.
 13. **Search result order** — password files rank above folders unless the
     query typed a folder's *entire* folder-relative path (`pathFullyTyped`), in
     which case that folder leads. `m.group` (0 exact folder / 1 file / 2 other

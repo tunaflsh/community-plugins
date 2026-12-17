@@ -84,17 +84,17 @@ local detailActions = {}
 -- to decide where the path ends and the fuzzy filter begins.
 local lastDetailPath = nil
 -- The entry a path-less quick-action IPC call acts on: the last one the user
--- opened (fetchDetail), acted on (runAction), or narrowed a query down to a
--- single hit for (onQuery). No row-highlight callback exists for a launcher
--- provider, so this is the closest thing to "the current entry".
+-- opened (fetchDetail), acted on (runAction), created (newEntry), or narrowed
+-- a query down to a single hit for (onQuery). No row-highlight callback exists
+-- for a launcher provider, so this is the closest thing to "the current entry".
 --
 -- IPC does not reach this VM: `[[launcher_provider]]` entries are not
 -- IPC-addressable, so `onIpc` runs in the sibling `[[service]]` entry instead
 -- (same file, separate VM — v5 has no plugin module system, entries share no
--- Luau state). The two VMs bridge this one value through `noctalia.state`:
--- the launcher VM publishes every change under STATE_CURRENT_ENTRY, the
--- service VM reads it back in `onIpc`.
+-- Luau state). The two VMs bridge shared state through `noctalia.state`:
+-- STATE_CURRENT_ENTRY for quick actions and STATE_LAST_QUERY for `reopen`.
 local STATE_CURRENT_ENTRY = "launcher-pass.current-entry"
+local STATE_LAST_QUERY = "launcher-pass.last-query" -- last normalized query for `reopen` IPC
 
 -- ── small helpers ──────────────────────────────────────────────────────────
 local function tr(key, subst)
@@ -106,15 +106,18 @@ local function trim(s)
 end
 
 -- Publish the "current entry" for the service VM's quick-action IPC (see
--- STATE_CURRENT_ENTRY). Called from the launcher VM only, on the events that
--- pin down an entry: detail open, row action, and a query that narrowed to a
--- single hit (that last one can repeat the same value over a few keystrokes —
--- fine, `state.set` of an unchanged value is cheap and idempotent).
+-- STATE_CURRENT_ENTRY). Called on events that pin down an entry: detail open,
+-- row action, entry creation, explicit IPC payload, and a query narrowed to a
+-- single hit (`state.set` of an unchanged value is cheap and idempotent).
 local function setCurrentEntry(path)
   if path == nil or path == "" then
     return
   end
   noctalia.state.set(STATE_CURRENT_ENTRY, path)
+end
+
+local function setLastQuery(query)
+  noctalia.state.set(STATE_LAST_QUERY, query or "")
 end
 
 local function storeDir()
@@ -1262,6 +1265,7 @@ end
 local function fetchDetail(entryPath, text, filter)
   lastDetailPath = entryPath      -- disambiguates the next splitDetailQuery
   setCurrentEntry(entryPath)      -- path-less quick-action IPC targets this
+  setLastQuery(":" .. entryPath .. " ")
 
   local hit = detailCache[entryPath]
   if hit and (noctalia.nowMs() - hit.at) < hit.ttl then
@@ -1662,6 +1666,9 @@ local function newEntry(path)
           noctalia.notifyError(tr("notification.create-failed"), subject)
           return
         end
+        lastDetailPath = path
+        setCurrentEntry(path)
+        setLastQuery(":" .. path .. " ")
         buildIndex(nil) -- pull the new entry into the store index for browse/search
         if term == nil then
           noctalia.notify(tr("notification.created"), subject)
@@ -1675,6 +1682,7 @@ local function newEntry(path)
           argv[#argv + 1] = a
         end
         runUnbounded(argv, function()
+          detailCache[path] = nil
           noctalia.notify(tr("notification.created"), subject)
         end)
       end)
@@ -1708,6 +1716,7 @@ local function runAction(ctx)
   local subject = ctx.entryPath:match("[^/]+$") or ctx.entryPath
   local fieldSubject = ctx.kind == "field" and (ctx.key or subject) or subject
   setCurrentEntry(ctx.entryPath) -- path-less quick-action IPC targets this
+  setLastQuery(":" .. ctx.entryPath .. " ")
 
   if ctx.verb == "type" then
     if ctx.kind == "otp" then
@@ -1737,11 +1746,14 @@ function onQuery(text)
   -- "New entry" browse row or by typing it; the rest is the editable new path.
   local createConfirmRest = text:match("^%s*%+!(.*)$")
   if createConfirmRest then
-    launcher.setResults(text, renderCreateConfirmRows(trim(createConfirmRest)))
+    local path = trim(createConfirmRest)
+    setLastQuery("+" .. path)
+    launcher.setResults(text, renderCreateConfirmRows(path))
     return
   end
   local createRest = text:match("^%s*%+(.*)$")
   if createRest then
+    setLastQuery("+" .. trim(createRest))
     showCreateMenu(text, createRest)
     return
   end
@@ -1752,7 +1764,9 @@ function onQuery(text)
   -- the entry path (the confirm view has no row filter, so no split needed).
   local genRest = text:match("^%s*:!(.+)$")
   if genRest then
-    launcher.setResults(text, renderGenerateConfirmRows(trim(genRest)))
+    local path = trim(genRest)
+    setLastQuery(":" .. path .. " ")
+    launcher.setResults(text, renderGenerateConfirmRows(path))
     return
   end
 
@@ -1772,6 +1786,7 @@ function onQuery(text)
   end
 
   local trimmed = trim(text)
+  setLastQuery(trimmed)
   local folder, search = splitPath(trimmed)
   local frags = fragments(search)
 
@@ -1917,21 +1932,48 @@ local function quickResolve(entryPath, subject, failKey, fn)
   end)
 end
 
+local function entryAction(fn)
+  return function(event, explicit)
+    local entryPath = explicit
+    if entryPath == "" then
+      entryPath = trim(noctalia.state.get(STATE_CURRENT_ENTRY) or "")
+    end
+    if entryPath == "" then
+      noctalia.log("launcher-pass: IPC '" .. event .. "' has no target (no path given, no entry used yet)")
+      noctalia.notifyError(tr("notification.quick-action-failed"), tr("notification.no-current-entry"))
+      return
+    end
+    setCurrentEntry(entryPath) -- an explicit path becomes the new current entry
+    if explicit ~= "" then
+      setLastQuery(":" .. explicit .. " ")
+    end
+    fn(entryPath, entryPath:match("[^/]+$") or entryPath)
+  end
+end
+
 local QUICK_ACTIONS = {
-  ["copy-password"] = function(p, s) copyViaPass({ "pass", "-c", p }, s) end,
-  ["copy-otp"] = function(p, s) copyViaPass({ "pass", "otp", "-c", p }, s) end,
-  ["type-otp"] = function(p, s) typeOtp(p, s) end,
-  ["copy-username"] = function(p, s)
+  ["copy-password"] = entryAction(function(p, s) copyViaPass({ "pass", "-c", p }, s) end),
+  ["copy-otp"] = entryAction(function(p, s) copyViaPass({ "pass", "otp", "-c", p }, s) end),
+  ["type-otp"] = entryAction(function(p, s) typeOtp(p, s) end),
+  ["copy-username"] = entryAction(function(p, s)
     quickResolve(p, s, "notification.copy-failed", function(d) copyPlain(d.username, s) end)
-  end,
-  ["type-username"] = function(p, s)
+  end),
+  ["type-username"] = entryAction(function(p, s)
     quickResolve(p, s, "notification.type-failed", function(d) typeValue(d.username, s) end)
-  end,
-  ["type-password"] = function(p, s)
+  end),
+  ["type-password"] = entryAction(function(p, s)
     quickResolve(p, s, "notification.type-failed", function(d) typeValue(d.password, s) end)
+  end),
+  ["autotype"] = entryAction(function(p, _) autotypeEntry(p) end),
+  ["reopen"] = function(_, explicit)
+    if explicit ~= "" then
+      setCurrentEntry(explicit)
+      setLastQuery(":" .. explicit .. " ")
+      reopenLauncherPanel(":" .. explicit .. " ")
+      return
+    end
+    reopenLauncherPanel(noctalia.state.get(STATE_LAST_QUERY) or "")
   end,
-  ["autotype"] = function(p, _) autotypeEntry(p) end,
-  ["reopen"] = function(p, _) reopenLauncherPanel(":" .. p .. " ") end,
 }
 
 function onIpc(event, payload)
@@ -1941,22 +1983,7 @@ function onIpc(event, payload)
     noctalia.notifyError(tr("notification.quick-action-failed"), tr("notification.quick-action-unknown"))
     return
   end
-  local entryPath = trim(payload or "")
-  if entryPath == "" then
-    entryPath = trim(noctalia.state.get(STATE_CURRENT_ENTRY) or "")
-  end
-  if entryPath == "" then
-    if event == "reopen" then
-      -- On first reopen fall back to "<leader>pass"
-      reopenLauncherPanel("")
-      return
-    end
-    noctalia.log("launcher-pass: IPC '" .. event .. "' has no target (no path given, no entry used yet)")
-    noctalia.notifyError(tr("notification.quick-action-failed"), tr("notification.no-current-entry"))
-    return
-  end
-  setCurrentEntry(entryPath) -- an explicit path becomes the new current entry
-  run(entryPath, entryPath:match("[^/]+$") or entryPath)
+  run(event, trim(payload or ""))
 end
 
 -- Build the store index at load so the first query renders without waiting on

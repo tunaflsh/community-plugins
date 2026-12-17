@@ -136,8 +136,8 @@ Confirming closes the launcher and runs `pass generate <path>` (a fresh random
 password), then — if a terminal resolves — opens `pass edit <path>` so you can
 add a username and other fields (no time limit). When the editor exits a
 **"Password entry created"** notification fires and the launcher stays closed;
-the new entry shows up next time you open it. `pass` also rejects paths
-containing `..`.
+the new entry becomes the target for quick actions and `reopen`. `pass` also
+rejects paths containing `..`.
 
 If GPG needs a passphrase, a pinentry dialog appears; the launcher hides itself
 so the dialog can take focus and reopens once decryption finishes.
@@ -183,7 +183,7 @@ launcher provider itself cannot receive IPC.)
 | `copy-otp` | `pass otp -c` — current OTP to clipboard, auto-cleared |
 | `type-otp` | type the current OTP with the typing backend |
 | `autotype` | the full **Autotype login** sequence (respects the autotype settings) |
-| `reopen` | reopen the launcher on the current entry's detail view, or at `/pass` when there is no current entry yet |
+| `reopen` | reopen the last launcher view, or `[entry-path]`'s detail view when given |
 
 **Which entry?** With no `entry-path`, the action runs on the **current entry** —
 the last one you opened, acted on, or narrowed a launcher search down to a
@@ -198,9 +198,9 @@ arguments on whitespace, so an explicit path must have **no spaces**; an entry
 whose name contains a space can only be reached through the no-path (current
 entry) form.
 
-After the launcher is closed `reopen` can be used to navigate to the last entry
-without searching for it all over again. On first launch, with no current entry
-yet, it opens the normal `/pass` root instead of failing.
+After the launcher is closed, `reopen` restores the last view (entry detail,
+folder, search, creation menu, or `/pass`), or the new entry after creating
+one. With no prior view yet it opens `/pass`.
 
 Each action behaves exactly like activating the matching detail row: same
 clipboard timeout, typing delays, and "Copied to clipboard" / failure
