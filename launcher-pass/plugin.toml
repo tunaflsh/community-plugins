@@ -2,14 +2,14 @@
 # Port of the QML v4 plugin to Luau (see CLAUDE.md).
 #
 # plugin_api = 26: the highest-level feature currently used is
-# noctalia.getSetting (lands at level 26), read to find the launcher's
-# configured leader character (shell.launcher.provider_prefix) for the
-# pinentry-dance panel reopen. Bump this only when a later port step pulls in
-# something newer.
+# noctalia.getSetting (lands at level 26), read to resolve the launcher's
+# provider prefix (shell.launcher.provider_prefix + optional per-provider
+# trigger override) for pinentry/reopen panel contexts. Bump this only when a
+# later port step pulls in something newer.
 
 id = "mellotanica/launcher-pass"
 name = "Launcher pass"
-version = "2.8.2"
+version = "2.8.3"
 plugin_api = 26
 author = "Marco Melletti"
 license = "MIT"

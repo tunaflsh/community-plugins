@@ -25,8 +25,8 @@ launcher-pass/
 ```
 
 `plugin_api = 26` — the highest-level runtime call used is `noctalia.getSetting`
-(reads `shell.launcher.provider_prefix`). Bump only if a change pulls in
-something newer.
+(reads the resolved launcher prefix from `shell.launcher`). Bump only if a
+change pulls in something newer.
 
 ---
 
@@ -363,8 +363,8 @@ spaces is only reachable through the no-payload / state path. `event` not in
 `QUICK_ACTIONS` → `notification.quick-action-unknown`; no payload and nothing in
 state yet → `notification.no-current-entry`; both under the
 `notification.quick-action-failed` title, nothing runs. The one exception is
-`reopen`, which falls back to the normal `<leader>pass ` root view when there is
-no current entry yet (first launch).
+`reopen`, which falls back to the resolved launcher provider prefix when there
+is no current entry yet (first launch).
 
 `QUICK_ACTIONS` maps each event to the **same helper the matching detail row
 uses**:
@@ -497,11 +497,14 @@ dialog more time to spawn while the panel is still open, and depending on the
 window manager it may then fail to get focus at all). If `pass show`
 wins, gpg-agent had the passphrase cached, no dialog appeared, the panel is never
 touched — no flicker. If the sleep wins, the panel is closed; when `pass show`
-finally resolves **successfully** it reopens with context `<leader> .. "pass " ..
-text`, which the host re-delivers as a fresh `onQuery` that finds the now-warm
-`detailCache` and re-renders. `<leader>` is
-`noctalia.getSetting("shell.launcher.provider_prefix")` (fallback `">"`) —
-**never hardcode it**, or the reopened context isn't recognised as a command.
+finally resolves **successfully** it reopens with context
+`launcherProviderPrefix() .. " " .. text`, which the host re-delivers as a fresh
+`onQuery` that finds the now-warm `detailCache` and re-renders. The resolved
+provider prefix is `shell.launcher.provider_prefix` (host default `/`, also used
+if missing/empty) plus this provider's trigger word (`pass` unless overridden
+via `shell.launcher.providers["mellotanica/launcher-pass:pass"].prefix`; an
+empty override falls back to `pass`) — **never hardcode either part**, or the
+reopened context isn't recognised as a command.
 `copyViaPass` / `typeViaBackend` sidestep all this by closing the launcher up front
 and never reopening.
 
@@ -582,7 +585,7 @@ Do not regress these without a deliberate reason:
     narrowed to a single search hit). Unknown event →
     `notification.quick-action-unknown`; no target →
     `notification.no-current-entry` for the action events, while `reopen`
-    falls back to the normal `<leader>pass ` root view. Events are matched in
+    falls back to the resolved launcher provider prefix. Events are matched in
     `QUICK_ACTIONS`, not declared in `plugin.toml`.
 13. **Search result order** — password files rank above folders unless the
     query typed a folder's *entire* folder-relative path (`pathFullyTyped`), in
@@ -598,8 +601,8 @@ Choices made during the QML→Luau rewrite and later, with the reasoning that
 should survive into future changes:
 
 - **`plugin_api = 26`.** Lowest level that supplies everything used; the ceiling
-  at time of writing is 28. `noctalia.getSetting` (for the launcher leader) is
-  what set the floor at 26.
+  at time of writing is 28. `noctalia.getSetting` (for the resolved launcher
+  prefix) is what set the floor at 26.
 - **Settings are top-level `[[setting]]` blocks**, not
   `[[launcher_provider.setting]]`. The manifest docs only document nested
   settings for `widget`/`panel`, and every sibling launcher plugin uses top-level
@@ -745,6 +748,13 @@ should survive into future changes:
   name can only come through the state path).
 - **`<leader>` (`shell.launcher.provider_prefix`, `/` by default) is read at
   runtime.** The one value in the pinentry reopen that must never be hardcoded.
+- **The provider trigger word is resolved at runtime too.** The resolved
+  launcher prefix combines
+  `shell.launcher.provider_prefix` (host default `/`; missing/empty falls back to
+  `/`) with this provider's trigger word (`pass`, or the per-user override in
+  `shell.launcher.providers["mellotanica/launcher-pass:pass"].prefix`; empty
+  override falls back to `pass`). Used for every pinentry/`reopen` panel context;
+  never hardcode either half.
 - **`translations/*.json` is nested JSON.** `noctalia.tr("settings.store-path.label")`
   resolves the dotted key against the nesting — how the working sibling plugins
   are shaped. `en.json` is canonical; every key must exist in all 11 locales
@@ -780,7 +790,7 @@ order is already the sorted order).
 | `runStream(shellString, onLine)` | `sh -c`, **no timeout**; `onLine(line)` per stdout line (`\r` stripped, a final unterminated line is dropped); no stderr, no exit callback. Max 4 live streams per VM; stopped on plugin reload. Returns false when refused. Wrapped by `runUnbounded`. |
 | `readFile(path)` / `writeFile(path, content)` / `removeFile(path)` | sync; absolute paths as-is. `runUnbounded`'s stderr/cancel side files. |
 | `getConfig(key)` | manifest setting value (default from the manifest) |
-| `getSetting("shell.launcher.provider_prefix")` | host config; `plugin_api ≥ 26` |
+| `getSetting("shell.launcher")` | host launcher config (`provider_prefix` plus optional `providers` overrides); leaf-key fallback; `plugin_api ≥ 26` |
 | `getenv(name)` / `expandPath(p)` | environment / `~` expansion |
 | `copyToClipboard(text, mime)` | `mime` is **mandatory** (`"text/plain"`) |
 | `notify(title, body)` / `notifyError(title, body)` | toasts |
