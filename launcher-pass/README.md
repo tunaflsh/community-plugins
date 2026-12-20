@@ -12,9 +12,11 @@ other field — without opening a terminal.
 | Entries | Launcher provider: `pass`; service: `quick-actions` (IPC) |
 | Launcher Prefix | `/pass` |
 
-The prefix is `pass` preceded by your launcher's provider prefix
-(`shell.launcher.provider_prefix`, `/` by default). Every example below assumes
-the default, so adjust `/pass` if you changed it.
+The prefix is your launcher's provider prefix (`shell.launcher.provider_prefix`,
+`/` by default) followed by this provider's trigger word (`pass`, unless you
+override it under `[shell.launcher.providers."mellotanica/launcher-pass:pass"]`).
+Every example below assumes the defaults, so adjust `/pass` if you changed
+either part.
 
 ## Requirements
 
@@ -230,9 +232,10 @@ noctalia msg panel-toggle launcher "/pass "
 noctalia msg panel-close  launcher
 ```
 
-Replace `/` with your `provider_prefix` if you changed it. The plugin uses these
-same `panel-close` / `panel-open` commands internally to juggle focus around the
-GPG pinentry prompt.
+Replace `/` with your `provider_prefix` and `pass` with your provider trigger
+override, if changed. The plugin resolves both at runtime and uses these same
+`panel-close` / `panel-open` commands internally to juggle focus around the GPG
+pinentry prompt.
 
 ## Notes
 

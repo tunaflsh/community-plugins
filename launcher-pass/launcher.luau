@@ -95,6 +95,11 @@ local lastDetailPath = nil
 -- the launcher VM publishes every change under STATE_CURRENT_ENTRY, the
 -- service VM reads it back in `onIpc`.
 local STATE_CURRENT_ENTRY = "launcher-pass.current-entry"
+-- Fully-qualified [[launcher_provider]] id from plugin.toml. The host lets
+-- users override its trigger word under shell.launcher.providers, so reopen
+-- must not assume the manifest's "pass" trigger is still the active one.
+local PROVIDER_ENTRY_ID = "mellotanica/launcher-pass:pass"
+local DEFAULT_PROVIDER_TRIGGER = "pass"
 
 -- ── small helpers ──────────────────────────────────────────────────────────
 local function tr(key, subst)
@@ -1137,15 +1142,43 @@ local function closeLauncherPanel(cb)
   noctalia.runAsync({ "noctalia", "msg", "panel-close", "launcher" }, cb)
 end
 
--- The character that starts a launcher command (our own CLAUDE.md examples
--- write ">pass ...", but the leading ">" itself is a user setting —
--- shell.launcher.provider_prefix, e.g. "/" on this system). Reading it wrong
--- would reopen the panel with a string it no longer recognises as a command
--- at all. noctalia.getSetting requires plugin_api = 26.
-local DEFAULT_LEADER = ">"
+-- The launcher's resolved provider prefix is the common prefix character
+-- (shell.launcher.provider_prefix, "/" by host default) followed by this
+-- provider's trigger word. The trigger defaults to the manifest's "pass" but
+-- can be overridden per-user via
+--   [shell.launcher.providers."mellotanica/launcher-pass:pass"]
+--   prefix = "pw"
+-- The host only applies a non-empty override; empty falls back to "pass".
+-- noctalia.getSetting requires plugin_api = 26.
+local DEFAULT_LEADER = "/"
 
-local function launcherLeader()
-  return noctalia.getSetting("shell.launcher.provider_prefix") or DEFAULT_LEADER
+local function launcherSettings()
+  local cfg = noctalia.getSetting("shell.launcher")
+  if type(cfg) == "table" then
+    return cfg
+  end
+  -- Fallback for hosts/mocks that only resolve the individual leaf keys.
+  return {
+    provider_prefix = noctalia.getSetting("shell.launcher.provider_prefix"),
+    providers = noctalia.getSetting("shell.launcher.providers"),
+  }
+end
+
+local function launcherProviderPrefix()
+  local cfg = launcherSettings()
+  local leader = cfg.provider_prefix
+  if type(leader) ~= "string" or leader == "" then
+    leader = DEFAULT_LEADER
+  end
+  local trigger = DEFAULT_PROVIDER_TRIGGER
+  local providers = cfg.providers
+  if type(providers) == "table" then
+    local own = providers[PROVIDER_ENTRY_ID]
+    if type(own) == "table" and type(own.prefix) == "string" and own.prefix ~= "" then
+      trigger = own.prefix
+    end
+  end
+  return leader .. trigger
 end
 
 -- Reopens with the exact input the launcher had before it was closed, as the
@@ -1154,7 +1187,7 @@ end
 -- script tracking "what was on screen" itself. `text` is the raw onQuery
 -- text (no leader/prefix), so the context reconstructs the full input.
 local function reopenLauncherPanel(text)
-  local context = launcherLeader() .. "pass " .. text
+  local context = launcherProviderPrefix() .. " " .. text
   noctalia.runAsync({ "noctalia", "msg", "panel-open", "launcher", context }, function() end)
 end
 
