@@ -84,17 +84,22 @@ local detailActions = {}
 -- to decide where the path ends and the fuzzy filter begins.
 local lastDetailPath = nil
 -- The entry a path-less quick-action IPC call acts on: the last one the user
--- opened (fetchDetail), acted on (runAction), or narrowed a query down to a
--- single hit for (onQuery). No row-highlight callback exists for a launcher
--- provider, so this is the closest thing to "the current entry".
+-- opened (fetchDetail), acted on (runAction), created (newEntry), or narrowed
+-- a query down to a single hit for (onQuery). No row-highlight callback exists
+-- for a launcher provider, so this is the closest thing to "the current entry".
 --
 -- IPC does not reach this VM: `[[launcher_provider]]` entries are not
 -- IPC-addressable, so `onIpc` runs in the sibling `[[service]]` entry instead
 -- (same file, separate VM — v5 has no plugin module system, entries share no
--- Luau state). The two VMs bridge this one value through `noctalia.state`:
--- the launcher VM publishes every change under STATE_CURRENT_ENTRY, the
--- service VM reads it back in `onIpc`.
+-- Luau state). The two VMs bridge shared state through `noctalia.state`:
+-- STATE_CURRENT_ENTRY for quick actions and STATE_LAST_QUERY for `reopen`.
 local STATE_CURRENT_ENTRY = "launcher-pass.current-entry"
+local STATE_LAST_QUERY = "launcher-pass.last-query" -- last normalized query for `reopen` IPC
+-- Fully-qualified [[launcher_provider]] id from plugin.toml. The host lets
+-- users override its trigger word under shell.launcher.providers, so reopen
+-- must not assume the manifest's "pass" trigger is still the active one.
+local PROVIDER_ENTRY_ID = "mellotanica/launcher-pass:pass"
+local DEFAULT_PROVIDER_TRIGGER = "pass"
 
 -- ── small helpers ──────────────────────────────────────────────────────────
 local function tr(key, subst)
@@ -106,15 +111,18 @@ local function trim(s)
 end
 
 -- Publish the "current entry" for the service VM's quick-action IPC (see
--- STATE_CURRENT_ENTRY). Called from the launcher VM only, on the events that
--- pin down an entry: detail open, row action, and a query that narrowed to a
--- single hit (that last one can repeat the same value over a few keystrokes —
--- fine, `state.set` of an unchanged value is cheap and idempotent).
+-- STATE_CURRENT_ENTRY). Called on events that pin down an entry: detail open,
+-- row action, entry creation, explicit IPC payload, and a query narrowed to a
+-- single hit (`state.set` of an unchanged value is cheap and idempotent).
 local function setCurrentEntry(path)
   if path == nil or path == "" then
     return
   end
   noctalia.state.set(STATE_CURRENT_ENTRY, path)
+end
+
+local function setLastQuery(query)
+  noctalia.state.set(STATE_LAST_QUERY, query or "")
 end
 
 local function storeDir()
@@ -470,7 +478,7 @@ end
 -- service VMs (they share pluginDataDir), where an unseeded math.random isn't.
 local VM_TAG = (tostring({}):match("0x(%x+)") or tostring({}):gsub("%W", ""))
 local unboundedSeq = 0
-local function runUnbounded(argv, cb)
+local function runUnbounded(argv, cb, cancel)
   unboundedSeq = unboundedSeq + 1
   local marker = "__launcher_pass_exit_" .. VM_TAG .. "_" .. tostring(math.floor(noctalia.nowMs()))
       .. "_" .. tostring(unboundedSeq) .. "__"
@@ -479,8 +487,24 @@ local function runUnbounded(argv, cb)
   for i, a in ipairs(argv) do
     parts[i] = shq(a)
   end
-  local cmd = table.concat(parts, " ") .. " </dev/null 2>" .. shq(errFile)
-      .. "; printf '\\n%s %d\\n' " .. shq(marker) .. ' "$?"'
+  local run = table.concat(parts, " ") .. " </dev/null 2>" .. shq(errFile)
+  local cmd
+  if cancel ~= nil and cancel.file ~= nil and cancel.tag ~= nil then
+    local tag = shq(cancel.tag)
+    local term = "for f in $(grep -alF " .. tag
+        .. " /proc/[0-9]*/environ 2>/dev/null); do p=${f#/proc/}; p=${p%/environ}; "
+        .. "kill -TERM \"$p\" 2>/dev/null; done; kill -TERM \"$child\" 2>/dev/null"
+    local kill = "for f in $(grep -alF " .. tag
+        .. " /proc/[0-9]*/environ 2>/dev/null); do p=${f#/proc/}; p=${p%/environ}; "
+        .. "kill -KILL \"$p\" 2>/dev/null; done; kill -KILL \"$child\" 2>/dev/null"
+    cmd = run .. " & child=$!; ( while [ ! -e " .. shq(cancel.file) .. " ]; do sleep 0.1; done; "
+        .. term .. "; sleep 0.2; " .. kill
+        .. " ) >/dev/null 2>&1 & watcher=$!; wait \"$child\"; code=$?; "
+        .. "kill \"$watcher\" 2>/dev/null; wait \"$watcher\" 2>/dev/null; "
+        .. "printf '\\n%s %d\\n' " .. shq(marker) .. ' "$code"'
+  else
+    cmd = run .. "; printf '\\n%s %d\\n' " .. shq(marker) .. ' "$?"'
+  end
 
   local lines, done = {}, false
   local started = noctalia.runStream ~= nil and noctalia.runStream(cmd, function(line)
@@ -1121,15 +1145,43 @@ local function closeLauncherPanel(cb)
   noctalia.runAsync({ "noctalia", "msg", "panel-close", "launcher" }, cb)
 end
 
--- The character that starts a launcher command (our own CLAUDE.md examples
--- write ">pass ...", but the leading ">" itself is a user setting —
--- shell.launcher.provider_prefix, e.g. "/" on this system). Reading it wrong
--- would reopen the panel with a string it no longer recognises as a command
--- at all. noctalia.getSetting requires plugin_api = 26.
-local DEFAULT_LEADER = ">"
+-- The launcher's resolved provider prefix is the common prefix character
+-- (shell.launcher.provider_prefix, "/" by host default) followed by this
+-- provider's trigger word. The trigger defaults to the manifest's "pass" but
+-- can be overridden per-user via
+--   [shell.launcher.providers."mellotanica/launcher-pass:pass"]
+--   prefix = "pw"
+-- The host only applies a non-empty override; empty falls back to "pass".
+-- noctalia.getSetting requires plugin_api = 26.
+local DEFAULT_LEADER = "/"
 
-local function launcherLeader()
-  return noctalia.getSetting("shell.launcher.provider_prefix") or DEFAULT_LEADER
+local function launcherSettings()
+  local cfg = noctalia.getSetting("shell.launcher")
+  if type(cfg) == "table" then
+    return cfg
+  end
+  -- Fallback for hosts/mocks that only resolve the individual leaf keys.
+  return {
+    provider_prefix = noctalia.getSetting("shell.launcher.provider_prefix"),
+    providers = noctalia.getSetting("shell.launcher.providers"),
+  }
+end
+
+local function launcherProviderPrefix()
+  local cfg = launcherSettings()
+  local leader = cfg.provider_prefix
+  if type(leader) ~= "string" or leader == "" then
+    leader = DEFAULT_LEADER
+  end
+  local trigger = DEFAULT_PROVIDER_TRIGGER
+  local providers = cfg.providers
+  if type(providers) == "table" then
+    local own = providers[PROVIDER_ENTRY_ID]
+    if type(own) == "table" and type(own.prefix) == "string" and own.prefix ~= "" then
+      trigger = own.prefix
+    end
+  end
+  return leader .. trigger
 end
 
 -- Reopens with the exact input the launcher had before it was closed, as the
@@ -1138,7 +1190,7 @@ end
 -- script tracking "what was on screen" itself. `text` is the raw onQuery
 -- text (no leader/prefix), so the context reconstructs the full input.
 local function reopenLauncherPanel(text)
-  local context = launcherLeader() .. "pass " .. text
+  local context = launcherProviderPrefix() .. " " .. text
   noctalia.runAsync({ "noctalia", "msg", "panel-open", "launcher", context }, function() end)
 end
 
@@ -1259,9 +1311,22 @@ end
 -- filter), echoed back to setResults / checked against lastQuery exactly like
 -- the browse path. `filter` fuzzy-narrows the rendered rows (see
 -- renderDetailRows).
+local activeDetailFetch = nil
+local detailFetchSeq = 0
+
+local function cancelActiveDetailFetch()
+  local fetch = activeDetailFetch
+  activeDetailFetch = nil
+  if fetch ~= nil then
+    fetch.cancel()
+  end
+end
+
 local function fetchDetail(entryPath, text, filter)
+  cancelActiveDetailFetch()
   lastDetailPath = entryPath      -- disambiguates the next splitDetailQuery
   setCurrentEntry(entryPath)      -- path-less quick-action IPC targets this
+  setLastQuery(":" .. entryPath .. " ")
 
   local hit = detailCache[entryPath]
   if hit and (noctalia.nowMs() - hit.at) < hit.ttl then
@@ -1275,12 +1340,21 @@ local function fetchDetail(entryPath, text, filter)
     { id = "decrypting", title = tr("detail.decrypting"), glyph = "refresh" },
   })
 
+  local resolved = false   -- true once the `pass show` callback has fired
+  local panelClosed = false -- true once the panel was actually closed
+  local cancelled = false   -- true once a newer query cancelled this fetch
+  local fetch = nil
+  detailFetchSeq = detailFetchSeq + 1
+  local cancelTag = "launcher-pass-detail-" .. VM_TAG .. "-" .. tostring(detailFetchSeq)
+      .. "-" .. tostring(math.floor(noctalia.nowMs()))
+  local cancelFile = noctalia.pluginDataDir() .. "/" .. cancelTag .. ".cancel"
+
   -- Populate detailCache / setResults *before* reopening the panel: reopening
   -- re-delivers `text` to onQuery, and that re-entrant fetchDetail must see a
   -- warm cache or it would start a second `pass show` (and a second pinentry
   -- prompt) right on top of this one.
   local function afterShow(result)
-    if lastQuery ~= text then
+    if cancelled or lastQuery ~= text then
       return -- a newer query superseded this one
     end
     if result.exitCode ~= 0 or result.timedOut then
@@ -1304,18 +1378,32 @@ local function fetchDetail(entryPath, text, filter)
     launcher.setResults(text, renderDetailRows(entryPath, data, filter))
   end
 
+  fetch = {
+    text = text,
+    cancel = function()
+      if cancelled then
+        return
+      end
+      cancelled = true
+      noctalia.writeFile(cancelFile, "cancel")
+    end,
+  }
+  activeDetailFetch = fetch
+
   -- Race the decrypt against a short grace period instead of closing the
   -- panel up front: if gpg-agent already has the passphrase cached, `pass
   -- show` returns almost instantly with no pinentry dialog ever appearing,
   -- and closing/reopening the panel for that would be a pointless flicker.
   -- Only if the grace period elapses first do we assume pinentry is up and
   -- belatedly close the panel so it can get focus.
-  local resolved = false   -- true once the `pass show` callback has fired
-  local panelClosed = false -- true once the panel was actually closed
 
   runUnbounded(
-    passArgv({ "pass", "show", entryPath }),
+    passArgv({ "pass", "show", entryPath }, false, { "LAUNCHER_PASS_FETCH_ID=" .. cancelTag }),
     function(result)
+      noctalia.removeFile(cancelFile)
+      if activeDetailFetch == fetch then
+        activeDetailFetch = nil
+      end
       resolved = true
       afterShow(result)
       -- Reopen only on a successful decrypt. On failure (cancelled pinentry,
@@ -1325,15 +1413,16 @@ local function fetchDetail(entryPath, text, filter)
       -- the launcher closed is the graceful exit — the user reopens it to
       -- retry.
       local ok = result.exitCode == 0 and not result.timedOut
-      if panelClosed and ok then
+      if panelClosed and ok and not cancelled and lastQuery == text then
         reopenLauncherPanel(text)
       end
-    end
+    end,
+    { file = cancelFile, tag = cancelTag }
   )
 
   noctalia.runAsync({ "sleep", tostring(pinentryGraceMs() / 1000) }, function()
-    if resolved then
-      return -- `pass show` already finished — no pinentry dialog to focus
+    if resolved or cancelled or lastQuery ~= text then
+      return -- `pass show` finished, or a newer query superseded this view
     end
     panelClosed = true
     closeLauncherPanel(function() end)
@@ -1662,6 +1751,9 @@ local function newEntry(path)
           noctalia.notifyError(tr("notification.create-failed"), subject)
           return
         end
+        lastDetailPath = path
+        setCurrentEntry(path)
+        setLastQuery(":" .. path .. " ")
         buildIndex(nil) -- pull the new entry into the store index for browse/search
         if term == nil then
           noctalia.notify(tr("notification.created"), subject)
@@ -1675,6 +1767,7 @@ local function newEntry(path)
           argv[#argv + 1] = a
         end
         runUnbounded(argv, function()
+          detailCache[path] = nil
           noctalia.notify(tr("notification.created"), subject)
         end)
       end)
@@ -1708,6 +1801,7 @@ local function runAction(ctx)
   local subject = ctx.entryPath:match("[^/]+$") or ctx.entryPath
   local fieldSubject = ctx.kind == "field" and (ctx.key or subject) or subject
   setCurrentEntry(ctx.entryPath) -- path-less quick-action IPC targets this
+  setLastQuery(":" .. ctx.entryPath .. " ")
 
   if ctx.verb == "type" then
     if ctx.kind == "otp" then
@@ -1730,6 +1824,9 @@ end
 -- ── host hooks ────────────────────────────────────────────────────────────
 function onQuery(text)
   lastQuery = text
+  if activeDetailFetch ~= nil and activeDetailFetch.text ~= text then
+    cancelActiveDetailFetch()
+  end
 
   -- "+!<path>" / "+<path>" — the creation menu and its confirm step. Its own
   -- prefix ("+"), never produced by browsing; "+!" is checked before "+" (the
@@ -1737,11 +1834,14 @@ function onQuery(text)
   -- "New entry" browse row or by typing it; the rest is the editable new path.
   local createConfirmRest = text:match("^%s*%+!(.*)$")
   if createConfirmRest then
-    launcher.setResults(text, renderCreateConfirmRows(trim(createConfirmRest)))
+    local path = trim(createConfirmRest)
+    setLastQuery("+" .. path)
+    launcher.setResults(text, renderCreateConfirmRows(path))
     return
   end
   local createRest = text:match("^%s*%+(.*)$")
   if createRest then
+    setLastQuery("+" .. trim(createRest))
     showCreateMenu(text, createRest)
     return
   end
@@ -1752,7 +1852,10 @@ function onQuery(text)
   -- the entry path (the confirm view has no row filter, so no split needed).
   local genRest = text:match("^%s*:!(.+)$")
   if genRest then
-    launcher.setResults(text, renderGenerateConfirmRows(trim(genRest)))
+    local path = trim(genRest)
+    lastDetailPath = path -- Cancel/reopen goes back to this exact detail path
+    setLastQuery(":" .. path .. " ")
+    launcher.setResults(text, renderGenerateConfirmRows(path))
     return
   end
 
@@ -1766,12 +1869,23 @@ function onQuery(text)
   -- survives.
   local detailRest = text:match("^%s*:(.+)$")
   if detailRest then
-    local entryPath, filter = splitDetailQuery(detailRest)
+    local stateQuery = noctalia.state.get(STATE_LAST_QUERY)
+    local entryPath, filter
+    if type(stateQuery) == "string" and trim(stateQuery) == trim(text) then
+      -- A reopen/IPC restore writes the normalized detail query into state
+      -- before the host re-delivers it here. That makes the whole remainder
+      -- the entry path (no row filter), even when it also looks like a
+      -- shorter known path plus filter.
+      entryPath, filter = trim(detailRest), ""
+    else
+      entryPath, filter = splitDetailQuery(detailRest)
+    end
     fetchDetail(entryPath, text, filter)
     return
   end
 
   local trimmed = trim(text)
+  setLastQuery(trimmed)
   local folder, search = splitPath(trimmed)
   local frags = fragments(search)
 
@@ -1861,6 +1975,7 @@ function onActivate(id)
     -- Trailing space: detail mode is ":<path> <filter>", so the just-opened
     -- state is ":<path> " with an empty filter, ready for the user to type a
     -- row filter (":<path> otp" → only the OTP rows).
+    lastDetailPath = rest -- activation names the exact path, disambiguating splitDetailQuery
     launcher.setQuery(":" .. rest .. " ")
   elseif kind == "edit" then
     editEntry(rest)
@@ -1895,9 +2010,8 @@ end
 -- Target entry: the `[entryPath]` payload if given, else STATE_CURRENT_ENTRY
 -- from `noctalia.state` — the launcher VM's "current entry" (last opened /
 -- acted on / narrowed to a single hit), bridged across because the two VMs
--- share no Luau state. `noctalia msg` splits its args on whitespace, so an
--- explicit `entryPath` payload must be space-free; the state-bridged path has
--- no such limit (use the no-payload form for entries whose name has spaces).
+-- share no Luau state. The IPC payload is all text after `<event>`, spaces
+-- preserved, so explicit paths may contain spaces too.
 --
 -- copy-password / copy-otp / type-otp reuse the same helpers as the detail
 -- rows unchanged (they decrypt via `pass` themselves). copy-username /
@@ -1917,21 +2031,48 @@ local function quickResolve(entryPath, subject, failKey, fn)
   end)
 end
 
+local function entryAction(fn)
+  return function(event, explicit)
+    local entryPath = explicit
+    if entryPath == "" then
+      entryPath = trim(noctalia.state.get(STATE_CURRENT_ENTRY) or "")
+    end
+    if entryPath == "" then
+      noctalia.log("launcher-pass: IPC '" .. event .. "' has no target (no path given, no entry used yet)")
+      noctalia.notifyError(tr("notification.quick-action-failed"), tr("notification.no-current-entry"))
+      return
+    end
+    setCurrentEntry(entryPath) -- an explicit path becomes the new current entry
+    if explicit ~= "" then
+      setLastQuery(":" .. explicit .. " ")
+    end
+    fn(entryPath, entryPath:match("[^/]+$") or entryPath)
+  end
+end
+
 local QUICK_ACTIONS = {
-  ["copy-password"] = function(p, s) copyViaPass({ "pass", "-c", p }, s) end,
-  ["copy-otp"] = function(p, s) copyViaPass({ "pass", "otp", "-c", p }, s) end,
-  ["type-otp"] = function(p, s) typeOtp(p, s) end,
-  ["copy-username"] = function(p, s)
+  ["copy-password"] = entryAction(function(p, s) copyViaPass({ "pass", "-c", p }, s) end),
+  ["copy-otp"] = entryAction(function(p, s) copyViaPass({ "pass", "otp", "-c", p }, s) end),
+  ["type-otp"] = entryAction(function(p, s) typeOtp(p, s) end),
+  ["copy-username"] = entryAction(function(p, s)
     quickResolve(p, s, "notification.copy-failed", function(d) copyPlain(d.username, s) end)
-  end,
-  ["type-username"] = function(p, s)
+  end),
+  ["type-username"] = entryAction(function(p, s)
     quickResolve(p, s, "notification.type-failed", function(d) typeValue(d.username, s) end)
-  end,
-  ["type-password"] = function(p, s)
+  end),
+  ["type-password"] = entryAction(function(p, s)
     quickResolve(p, s, "notification.type-failed", function(d) typeValue(d.password, s) end)
+  end),
+  ["autotype"] = entryAction(function(p, _) autotypeEntry(p) end),
+  ["reopen"] = function(_, explicit)
+    if explicit ~= "" then
+      setCurrentEntry(explicit)
+      setLastQuery(":" .. explicit .. " ")
+      reopenLauncherPanel(":" .. explicit .. " ")
+      return
+    end
+    reopenLauncherPanel(noctalia.state.get(STATE_LAST_QUERY) or "")
   end,
-  ["autotype"] = function(p, _) autotypeEntry(p) end,
-  ["reopen"] = function(p, _) reopenLauncherPanel(":" .. p .. " ") end,
 }
 
 function onIpc(event, payload)
@@ -1941,22 +2082,7 @@ function onIpc(event, payload)
     noctalia.notifyError(tr("notification.quick-action-failed"), tr("notification.quick-action-unknown"))
     return
   end
-  local entryPath = trim(payload or "")
-  if entryPath == "" then
-    entryPath = trim(noctalia.state.get(STATE_CURRENT_ENTRY) or "")
-  end
-  if entryPath == "" then
-    if event == "reopen" then
-      -- On first reopen fall back to "<leader>pass"
-      reopenLauncherPanel("")
-      return
-    end
-    noctalia.log("launcher-pass: IPC '" .. event .. "' has no target (no path given, no entry used yet)")
-    noctalia.notifyError(tr("notification.quick-action-failed"), tr("notification.no-current-entry"))
-    return
-  end
-  setCurrentEntry(entryPath) -- an explicit path becomes the new current entry
-  run(entryPath, entryPath:match("[^/]+$") or entryPath)
+  run(event, trim(payload or ""))
 end
 
 -- Build the store index at load so the first query renders without waiting on

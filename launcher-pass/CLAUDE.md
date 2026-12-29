@@ -25,8 +25,8 @@ launcher-pass/
 ```
 
 `plugin_api = 26` — the highest-level runtime call used is `noctalia.getSetting`
-(reads `shell.launcher.provider_prefix`). Bump only if a change pulls in
-something newer.
+(reads the resolved launcher prefix from `shell.launcher`). Bump only if a
+change pulls in something newer.
 
 ---
 
@@ -93,12 +93,14 @@ view; `+` the creation menu and `+!` its confirm step (each `…!` variant match
 first). Module locals are caches
 only (`indexReady`/`indexAt`, `detailCache`, `lastDetailPath`, `detailActions`,
 `lastQuery`). The launcher VM also tracks a "current entry" (last entry opened /
-acted on / narrowed to a single hit) and publishes it via
-`noctalia.state.set(STATE_CURRENT_ENTRY, …)` (`setCurrentEntry`, deduped by
-`lastPublishedEntry`) for the service VM's quick-action IPC — it is *not*
-navigation state, nothing routes on it. Drill-in / back are
-`launcher.setQuery(...)`; a bare `""`
-does not re-fire `onQuery`, so root "Go back" uses `" "` (trims to empty).
+acted on / created / narrowed to a single hit) and publishes it via
+`noctalia.state.set(STATE_CURRENT_ENTRY, …)` for the service VM's quick-action
+IPC. It mirrors the normalized last view in `STATE_LAST_QUERY` for `reopen`
+(detail without filter, confirm views to parent); neither value routes normal
+navigation, though an exact `STATE_LAST_QUERY` match tells detail parsing that a
+reopen handed it a whole path with no row filter. Drill-in / back are
+`launcher.setQuery(...)`; a bare `""` does not re-fire `onQuery`, so root "Go
+back" uses `" "` (trims to empty).
 
 ### Listing — index file + grep
 
@@ -348,23 +350,22 @@ picked one:
 
 - `fetchDetail` — opened the detail view;
 - `runAction` — activated a Copy/Type row;
+- `newEntry` — created a new entry with `pass generate`;
 - `onQuery`'s grep callback — the query narrowed to **exactly one** `entry:`
   row (0 or 2+ leaves the previous value; folders never count).
 
 Each of those calls `setCurrentEntry`, which publishes the path via
-`noctalia.state.set(STATE_CURRENT_ENTRY, …)` (deduped by `lastPublishedEntry`)
-— the only channel the service VM can read it on. State persists across the
-launcher closing, so a shortcut fired seconds later still hits the entry that
-was on screen. `onIpc` reads `noctalia.state.get(STATE_CURRENT_ENTRY)` when no
-payload is given. An explicit `[entryPath]` payload overrides it (and is
-re-published as the current entry) — but `noctalia msg` splits its args on
-whitespace, so that payload **must be space-free**; an entry whose name has
-spaces is only reachable through the no-payload / state path. `event` not in
-`QUICK_ACTIONS` → `notification.quick-action-unknown`; no payload and nothing in
-state yet → `notification.no-current-entry`; both under the
-`notification.quick-action-failed` title, nothing runs. The one exception is
-`reopen`, which falls back to the normal `<leader>pass ` root view when there is
-no current entry yet (first launch).
+`noctalia.state.set(STATE_CURRENT_ENTRY, …)` — the only channel the service VM
+can read it on. State persists across the launcher closing, so a shortcut fired
+seconds later still hits the entry that was on screen. `onIpc` reads
+`noctalia.state.get(STATE_CURRENT_ENTRY)` when no payload is given. An explicit
+`[entryPath]` payload overrides it; the IPC payload is all text after `<event>`,
+so spaces in the path are preserved. `event` not in `QUICK_ACTIONS` →
+`notification.quick-action-unknown`; no target →
+`notification.no-current-entry`. `reopen` instead reads
+`STATE_LAST_QUERY` (`setLastQuery`), updated on every `onQuery` (normalized:
+`""` at root, detail without filter, confirm views to parent) and on `newEntry`,
+falling back to the resolved launcher provider prefix when unset or empty.
 
 `QUICK_ACTIONS` maps each event to the **same helper the matching detail row
 uses**:
@@ -378,7 +379,7 @@ uses**:
 | `type-username` | `quickResolve` → `typeValue(data.username)` |
 | `type-password` | `quickResolve` → `typeValue(data.password)` |
 | `autotype` | `autotypeEntry(p)` |
-| `reopen` | `reopenLauncherPanel(":"..p.." ")` |
+| `reopen` | `reopenLauncherPanel(STATE_LAST_QUERY or "")` |
 
 `copy-password` / `copy-otp` / `type-otp` decrypt through `pass` themselves and
 need nothing more. The username/password ones need the parsed body first:
@@ -463,12 +464,11 @@ Its own `+` prefix (never produced by browsing), `+!` for the confirm step
   "does not exist" proceeds; exit 0 → `notification.create-exists`, anything
   else → `notification.create-failed`. On "proceed": close the panel, run
   `pass generate <path>` (no `-i` — brand-new entry, encrypt only, no pinentry;
-  `pass` still rejects `..`; via `runUnbounded`). On success
-  `buildIndex(nil)` (new entry enters the store index); then if `terminalArgv()`
-  resolves, spawn `pass edit <path>` in that terminal (EDITOR from
-  `editorCommand`, as in `editEntry`) via **`runUnbounded`** — runAsync's 60 s
-  ceiling would kill the terminal mid-edit. The launcher
-  **stays closed** either way; the only completion signal is
+  `pass` still rejects `..`; via `runUnbounded`). On success it targets the new
+  entry (`lastDetailPath`, `STATE_CURRENT_ENTRY`, `STATE_LAST_QUERY`) and runs
+  `buildIndex(nil)`; then if `terminalArgv()` resolves, spawns `pass edit
+  <path>` via **`runUnbounded`** and clears `detailCache[path]` on return. The
+  launcher **stays closed** either way; the only completion signal is
   `notification.created`, fired when `pass edit` returns (or right after
   `pass generate` when there is no terminal). No reopen into the detail view —
   that produced a close/reopen flicker when the editor exited.
@@ -497,11 +497,14 @@ dialog more time to spawn while the panel is still open, and depending on the
 window manager it may then fail to get focus at all). If `pass show`
 wins, gpg-agent had the passphrase cached, no dialog appeared, the panel is never
 touched — no flicker. If the sleep wins, the panel is closed; when `pass show`
-finally resolves **successfully** it reopens with context `<leader> .. "pass " ..
-text`, which the host re-delivers as a fresh `onQuery` that finds the now-warm
-`detailCache` and re-renders. `<leader>` is
-`noctalia.getSetting("shell.launcher.provider_prefix")` (fallback `">"`) —
-**never hardcode it**, or the reopened context isn't recognised as a command.
+finally resolves **successfully** it reopens with context
+`launcherProviderPrefix() .. " " .. text`, which the host re-delivers as a fresh
+`onQuery` that finds the now-warm `detailCache` and re-renders. The resolved
+provider prefix is `shell.launcher.provider_prefix` (host default `/`, also used
+if missing/empty) plus this provider's trigger word (`pass` unless overridden
+via `shell.launcher.providers["mellotanica/launcher-pass:pass"].prefix`; an
+empty override falls back to `pass`) — **never hardcode either part**, or the
+reopened context isn't recognised as a command.
 `copyViaPass` / `typeViaBackend` sidestep all this by closing the launcher up front
 and never reopening.
 
@@ -571,19 +574,18 @@ Do not regress these without a deliberate reason:
 12. **Quick-action IPC** — `onIpc(event, payload)` on the `[[service]]` entry
     (`…:quick-actions`, *not* the launcher provider — those aren't
     IPC-addressable) runs exactly one detail action with the launcher closed,
-    or reopens the detail view for `reopen`.
+    or reopens the last launcher view for `reopen`.
     Events: `copy-password`, `copy-otp`, `type-otp`, `copy-username`,
     `type-username`, `type-password`, `autotype` — each routed to the *same*
     helper as the matching detail row (via `withEntryData` for the ones needing
-    the decrypted body); `reopen` calls `reopenLauncherPanel` to open the
-    detail view. Target: the `[entryPath]` payload (space-free — CLI
-    splits on whitespace), else the launcher VM's current entry bridged through
-    `noctalia.state` (`STATE_CURRENT_ENTRY`; last entry opened / acted on /
-    narrowed to a single search hit). Unknown event →
+    the decrypted body); `reopen` calls `reopenLauncherPanel` with
+    `STATE_LAST_QUERY` (or `":"..payload.." "`). Target: `[entryPath]` payload
+    (spaces preserved), else `STATE_CURRENT_ENTRY` (last entry opened / acted on /
+    created / narrowed to a single search hit). Unknown event →
     `notification.quick-action-unknown`; no target →
-    `notification.no-current-entry` for the action events, while `reopen`
-    falls back to the normal `<leader>pass ` root view. Events are matched in
-    `QUICK_ACTIONS`, not declared in `plugin.toml`.
+    `notification.no-current-entry` for action events, while `reopen` opens
+    the resolved launcher provider prefix. Events are matched in `QUICK_ACTIONS`,
+    not declared in `plugin.toml`.
 13. **Search result order** — password files rank above folders unless the
     query typed a folder's *entire* folder-relative path (`pathFullyTyped`), in
     which case that folder leads. `m.group` (0 exact folder / 1 file / 2 other
@@ -598,8 +600,8 @@ Choices made during the QML→Luau rewrite and later, with the reasoning that
 should survive into future changes:
 
 - **`plugin_api = 26`.** Lowest level that supplies everything used; the ceiling
-  at time of writing is 28. `noctalia.getSetting` (for the launcher leader) is
-  what set the floor at 26.
+  at time of writing is 28. `noctalia.getSetting` (for the resolved launcher
+  prefix) is what set the floor at 26.
 - **Settings are top-level `[[setting]]` blocks**, not
   `[[launcher_provider.setting]]`. The manifest docs only document nested
   settings for `widget`/`panel`, and every sibling launcher plugin uses top-level
@@ -631,8 +633,12 @@ should survive into future changes:
 - **Detail path/filter boundary resolved against known paths.** `:<path> <filter>`
   can't split on the first space because a path may contain spaces;
   `splitDetailQuery` uses `lastDetailPath` then `detailCache` (longest match).
-  This also fixed a bug where typing anything in an open detail view turned the
-  whole string into a bogus entry path and fired a `pass show` per keystroke.
+  Entry activation and the Generate confirm view set `lastDetailPath` to their
+  exact target, and an exact `STATE_LAST_QUERY` match treats a reopened detail
+  query as the whole path (no filter), so a spaced path can't be mistaken for a
+  shorter known path plus filter. This also fixed a bug where typing anything in
+  an open detail view turned the whole string into a bogus entry path and fired
+  a `pass show` per keystroke.
 - **Row actions dispatch via a module-local `detailActions` table**, keyed by an
   opaque `act:<n>` id, not by encoding `{verb, kind, key, value}` into the id
   string (field keys/values can contain anything). Only one detail view is live,
@@ -705,6 +711,15 @@ should survive into future changes:
 - **The pinentry close only happens if `pass show` is still running after
   `pinentryGraceMs`** — a race, not an unconditional close — so a cached
   passphrase produces no flicker.
+- **Superseded detail fetches cancel their decrypt.** `fetchDetail` tags its
+  `pass show` with a unique `LAUNCHER_PASS_FETCH_ID` marker (leaving
+  `PINENTRY_USER_DATA` untouched for user pinentry wrappers) and records it as
+  the active fetch. When `onQuery` receives a different text (or a duplicate
+  `fetchDetail` starts), it writes a per-fetch cancel file. `runUnbounded`'s
+  watcher polls every 100 ms, scans `/proc/*/environ` for the marker, sends
+  TERM then KILL (200 ms later) to the `pass`/`gpg` tree and child, and the
+  completion callback removes the file. `lastQuery == text` guards stay as a
+  backstop so a superseded fetch never closes or reopens the panel.
 - **Quick-action IPC needs a `[[service]]` entry — a launcher provider can't
   receive IPC.** `noctalia msg plugin …:<launcher-id> …` errors with "no plugin
   entry matched"; only `[[service]]` / `[[widget]]` / `[[panel]]` / … entries
@@ -730,11 +745,18 @@ should survive into future changes:
   (`noctalia.state.get`), since the two VMs share no Luau state. The single-hit
   rule is deliberately strict (not "top of the list"): auto-typing into a
   focused window is unforgiving, so a broad query with several matches must
-  *not* silently retarget. A space-free `payload` path is still accepted as an
-  explicit override (`noctalia msg` splits args on whitespace, so a spaced entry
-  name can only come through the state path).
+  *not* silently retarget. An explicit `payload` path is still accepted as an
+  override; the IPC payload keeps spaces after `<event>`, so spaced entry names
+  work there too.
 - **`<leader>` (`shell.launcher.provider_prefix`, `/` by default) is read at
   runtime.** The one value in the pinentry reopen that must never be hardcoded.
+- **The provider trigger word is resolved at runtime too.** The resolved
+  launcher prefix combines
+  `shell.launcher.provider_prefix` (host default `/`; missing/empty falls back to
+  `/`) with this provider's trigger word (`pass`, or the per-user override in
+  `shell.launcher.providers["mellotanica/launcher-pass:pass"].prefix`; empty
+  override falls back to `pass`). Used for every pinentry/`reopen` panel context;
+  never hardcode either half.
 - **`translations/*.json` is nested JSON.** `noctalia.tr("settings.store-path.label")`
   resolves the dotted key against the nesting — how the working sibling plugins
   are shaped. `en.json` is canonical; every key must exist in all 11 locales
@@ -753,7 +775,7 @@ should survive into future changes:
 |---|---|
 | `function onQuery(text)` | keystroke handler; `text` is everything after the prefix (subject to `debounce_ms`) |
 | `function onActivate(id)` | row picked; `id` is the string set on that row |
-| `function onIpc(event, payload)` | fires in the `[[service]]` VM only: `noctalia msg plugin <id>:quick-actions all <event> [payload]`. `[[launcher_provider]]` entries are **not** IPC-addressable. `payload` is the CLI args after `<event>`, whitespace-joined → space-free in practice. |
+| `function onIpc(event, payload)` | fires in the `[[service]]` VM only: `noctalia msg plugin <id>:quick-actions all <event> [payload]`. `[[launcher_provider]]` entries are **not** IPC-addressable. `payload` is the CLI text after `<event>`, spaces preserved. |
 | `launcher.setResults(query, rows)` | publish rows; `query` **must echo** the answering `onQuery` text so stale async results are dropped; `{}` clears |
 | `launcher.setQuery(text)` | rewrite the launcher input, keep it open, re-fire `onQuery` (drill-in / back). A bare `""` does not re-fire. |
 
@@ -768,9 +790,9 @@ order is already the sorted order).
 |---|---|
 | `runAsync(argvOrString, cb [, timeoutMs])` | argv array = no shell; string = `sh -c`. `cb` gets `{exitCode, stdout, stderr, timedOut, stdoutTruncated, stderrTruncated}`. 3rd arg bounds the run, **clamped to [50 ms, 60 s], 5 s when omitted**; on expiry the host SIGTERMs then SIGKILLs the child's whole process group. No `cb` = detached fire-and-forget. No `env` / stdin option — prepend `env KEY=VAL …` argv elements. Only for short runs; anything waiting on the user goes through `runUnbounded`. |
 | `runStream(shellString, onLine)` | `sh -c`, **no timeout**; `onLine(line)` per stdout line (`\r` stripped, a final unterminated line is dropped); no stderr, no exit callback. Max 4 live streams per VM; stopped on plugin reload. Returns false when refused. Wrapped by `runUnbounded`. |
-| `readFile(path)` / `removeFile(path)` | sync; absolute paths as-is. `runUnbounded`'s stderr side file. |
+| `readFile(path)` / `writeFile(path, content)` / `removeFile(path)` | sync; absolute paths as-is. `runUnbounded`'s stderr/cancel side files. |
 | `getConfig(key)` | manifest setting value (default from the manifest) |
-| `getSetting("shell.launcher.provider_prefix")` | host config; `plugin_api ≥ 26` |
+| `getSetting("shell.launcher")` | host launcher config (`provider_prefix` plus optional `providers` overrides); leaf-key fallback; `plugin_api ≥ 26` |
 | `getenv(name)` / `expandPath(p)` | environment / `~` expansion |
 | `copyToClipboard(text, mime)` | `mime` is **mandatory** (`"text/plain"`) |
 | `notify(title, body)` / `notifyError(title, body)` | toasts |
@@ -798,20 +820,25 @@ to subprocesses (`grep`), parse only capped output, cap C-boundary calls
 - **String form = `sh -c`.** Needed only for pipes / redirects (`find … > file`,
   the `grep -iF` AND-chain). `shq(s)` single-quote-escapes; `reEsc(s)` escapes
   ERE metachars for a `grep -E` pattern.
-- **Long-running subprocesses → `runUnbounded(argv, cb)`.** `runAsync` is capped
-  at 60 s (see above), so every run that can wait on the user — `pass show` /
-  `pass -c` / `pass otp [-c]` / `pass generate [-i]` (pinentry, hardware key)
-  and the terminal running `pass edit` — goes through `runUnbounded` instead.
-  It builds `'arg'… </dev/null 2>'<errFile>'; printf '\n%s %d\n' '<marker>'
-  "$?"` from the argv (`shq` per element), runs it with `runStream`, collects
-  stdout lines until the marker line, then calls `cb` with a runAsync-shaped
-  `{exitCode, stdout, stderr, timedOut = false}` — `stdout` rebuilt exactly
-  (the leading `\n` terminates a final partial line), `stderr` read back from
-  `<pluginDataDir>/<marker>.err` and the file removed. The marker is
-  `__launcher_pass_exit_<VM_TAG>_<nowMs>_<seq>__`, `VM_TAG` a table address so
-  the launcher and service VMs (shared `pluginDataDir`) never collide. Ends on
-  the command's exit, not EOF. If `runStream` is missing or refuses (4-slot
-  cap), it logs and falls back to `runAsync(argv, cb, RUNASYNC_MAX_TIMEOUT_MS)`.
+- **Long-running subprocesses → `runUnbounded(argv, cb [, cancel])`.** `runAsync`
+  is capped at 60 s (see above), so every run that can wait on the user — `pass
+  show` / `pass -c` / `pass otp [-c]` / `pass generate [-i]` (pinentry,
+  hardware key) and the terminal running `pass edit` — goes through
+  `runUnbounded` instead. It builds `'arg'… </dev/null 2>'<errFile>'; printf
+  '\n%s %d\n' '<marker>' "$?"` from the argv (`shq` per element), runs it with
+  `runStream`, collects stdout lines until the marker line, then calls `cb` with
+  a runAsync-shaped `{exitCode, stdout, stderr, timedOut = false}` — `stdout`
+  rebuilt exactly (the leading `\n` terminates a final partial line), `stderr`
+  read back from `<pluginDataDir>/<marker>.err` and the file removed. The
+  marker is `__launcher_pass_exit_<VM_TAG>_<nowMs>_<seq>__`, `VM_TAG` a table
+  address so the launcher and service VMs (shared `pluginDataDir`) never
+  collide. Ends on the command's exit, not EOF. If `runStream` is missing or
+  refuses (4-slot cap), it logs and falls back to `runAsync(argv, cb,
+  RUNASYNC_MAX_TIMEOUT_MS)`.
+  The optional `cancel = { file, tag }` wraps the command in a watcher that
+  waits for `file` to exist, then kills every process whose environment contains
+  `tag` (`LAUNCHER_PASS_FETCH_ID` on detail decrypts) plus the direct child,
+  with TERM then KILL.
   Short runs (`find`, `grep`, `test -e`, `sleep`, typing-backend steps,
   `noctalia msg`) stay on `runAsync`.
 
